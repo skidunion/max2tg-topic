@@ -26,6 +26,10 @@ jobs:
       - uses: astral-sh/ruff-action@v3
         with:
           args: format --check
+      - uses: astral-sh/setup-uv@v7
+      - run: |
+          uv run --locked python patch_pymax.py
+          uv run --locked python -m unittest discover -s tests
 
   image:
     needs: lint

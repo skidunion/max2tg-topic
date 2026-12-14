@@ -6,8 +6,8 @@ ENV PYTHONUNBUFFERED=1 \
     DATA_DIR=/data
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install -r requirements.txt
+COPY requirements.txt patch_pymax.py ./
+RUN pip install -r requirements.txt && python patch_pymax.py
 
 COPY bridge.py russian_trusted_root_ca.pem ./
 

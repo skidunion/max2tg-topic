@@ -111,6 +111,8 @@ docker compose logs -f
 
 ```bash
 uv sync                 # окружение + ruff
+uv run python patch_pymax.py  # применить ту же правку PyMax, что и при сборке Docker
+uv run python -m unittest discover -s tests
 uv run ruff check --fix # линтер
 uv run ruff format      # форматтер
 ```
