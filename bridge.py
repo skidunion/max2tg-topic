@@ -179,6 +179,10 @@ class TelegramError(Exception):
     pass
 
 
+class TelegramReplyNotFound(TelegramError):
+    pass
+
+
 class Telegram:
     def __init__(
         self,
@@ -220,7 +224,7 @@ class Telegram:
         method: str,
         params: dict,
         files: dict[str, tuple[str, bytes]] | None = None,
-    ) -> dict:
+    ) -> dict | list[dict]:
         params = {**self.target, **params}
         wait = self._next_send - time.monotonic()
         if wait > 0:
@@ -257,12 +261,50 @@ class Telegram:
             if code and code >= 500:
                 await asyncio.sleep(2**attempt)
                 continue
-            raise TelegramError(f"{method}: {data.get('description')}")
+            description = data.get("description") or ""
+            if (
+                code == 400
+                and "reply_parameters" in params
+                and description.lower().endswith(
+                    ("message to be replied not found", "reply message not found")
+                )
+            ):
+                raise TelegramReplyNotFound(f"{method}: {description}")
+            raise TelegramError(f"{method}: {description}")
         raise TelegramError(f"{method}: не удалось после повторов")
+
+
+@dataclass
+class TelegramDelivery:
+    telegram: Telegram
+    reply_to: int | None = None
+    first_id: int | None = field(init=False, default=None)
+    text_id: int | None = field(init=False, default=None)
+
+    @property
+    def message_id(self) -> int | None:
+        return self.text_id or self.first_id
+
+    async def send(
+        self,
+        method: str,
+        params: dict,
+        files: dict[str, tuple[str, bytes]] | None = None,
+    ) -> None:
+        if self.reply_to is not None:
+            params = {**params, "reply_parameters": {"message_id": self.reply_to}}
+        result = await self.telegram.call(method, params, files)
+        self.reply_to = None
+        for message in result if isinstance(result, list) else [result]:
+            message_id = message["message_id"]
+            if message_id > 0:
+                self.first_id = self.first_id or message_id
+                if message.get("text") or message.get("caption"):
+                    self.text_id = self.text_id or message_id
 
     async def send_text(self, text: str) -> None:
         for chunk in split_text(text, TG_TEXT_LIMIT):
-            await self.call(
+            await self.send(
                 "sendMessage",
                 {
                     "text": chunk,
@@ -305,12 +347,13 @@ class Media:
 class Rendered:
     lines: list[str] = field(default_factory=list)
     media: list[Media] = field(default_factory=list)
+    reply_quote: str | None = None
 
 
 class State:
-    """Пересланные ID (защита от дублей) и время последнего сообщения (для догрузки)."""
+    """История пересылки, позиция для догрузки и ID сообщений Telegram для ответов."""
 
-    def __init__(self, path: Path, keep: int = 2000) -> None:
+    def __init__(self, path: Path, keep: int = 2000, *, route: str) -> None:
         self.path = path
         self.keep = keep
         try:
@@ -321,11 +364,16 @@ class State:
         # Время (мс) последнего обработанного сообщения; None — мост ещё ни разу не запускался.
         self.last_time: int | None = data.get("last_time")
         self._set = set(self.ids)
+        self._reply_routes: dict[str, dict[str, int]] = data.get("reply_routes", {})
+        self._telegram_ids = self._reply_routes.setdefault(route, {})
 
     def seen(self, message_id: int) -> bool:
         return message_id in self._set
 
-    def add(self, message_id: int, message_time: int) -> None:
+    def telegram_id(self, message_id: int) -> int | None:
+        return self._telegram_ids.get(str(message_id))
+
+    def add(self, message_id: int, message_time: int, telegram_id: int | None) -> None:
         self.ids.append(message_id)
         self._set.add(message_id)
         if len(self.ids) > self.keep:
@@ -333,11 +381,21 @@ class State:
                 self._set.discard(old)
             self.ids = self.ids[-self.keep :]
         self.last_time = max(self.last_time or 0, message_time)
+        if telegram_id is not None:
+            self._telegram_ids[str(message_id)] = telegram_id
         self.save()
 
     def save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"forwarded": self.ids, "last_time": self.last_time}))
+        tmp.write_text(
+            json.dumps(
+                {
+                    "forwarded": self.ids,
+                    "last_time": self.last_time,
+                    "reply_routes": self._reply_routes,
+                }
+            )
+        )
         tmp.replace(self.path)
 
 
@@ -377,7 +435,10 @@ class Bridge:
         self.names: dict[int, str] = {}
         self.admins: set[int] | None = None
         self.lock = asyncio.Lock()
-        self.state = State(cfg.data_dir / "state.json")
+        route = json.dumps(
+            [cfg.max_chat_id, tg.target["chat_id"], tg.target.get("message_thread_id")]
+        )
+        self.state = State(cfg.data_dir / "state.json", route=route)
         # Живые сообщения ждут, пока догрузится пропущенное, чтобы не нарушать порядок.
         self.ready = asyncio.Event()
 
@@ -493,7 +554,7 @@ class Bridge:
             quoted = (link.message.text or "вложение").replace("\n", " ")
             if len(quoted) > 120:
                 quoted = quoted[:117] + "…"
-            out.lines.append(
+            out.reply_quote = (
                 f"<blockquote>↩️ {html.escape(who)}: {html.escape(quoted)}</blockquote>"
             )
 
@@ -540,15 +601,18 @@ class Bridge:
 
     # ---- sending
 
-    async def send(self, r: Rendered) -> None:
-        text = "\n".join(r.lines)
+    async def send(self, r: Rendered, delivery: TelegramDelivery) -> None:
+        lines = r.lines
+        if r.reply_quote and delivery.reply_to is None:
+            lines = [*lines[:1], r.reply_quote, *lines[1:]]
+        text = "\n".join(lines)
         if not r.media:
-            await self.tg.send_text(text)
+            await delivery.send_text(text)
             return
 
         caption: str | None = text
         if len(text) > TG_CAPTION_LIMIT:
-            await self.tg.send_text(text)
+            await delivery.send_text(text)
             caption = None
 
         album = [m for m in r.media if m.kind in ("photo", "video")]
@@ -568,13 +632,13 @@ class Bridge:
                     item.update(caption=caption, parse_mode="HTML")
                     caption = None
                 items.append(item)
-            await self.tg.call("sendMediaGroup", {"media": items}, files)
+            await delivery.send("sendMediaGroup", {"media": items}, files)
 
         for m in singles:
-            await self.send_single(m, caption)
+            await self.send_single(m, caption, delivery)
             caption = None
 
-    async def send_single(self, m: Media, caption: str | None) -> None:
+    async def send_single(self, m: Media, caption: str | None, delivery: TelegramDelivery) -> None:
         extra = {"caption": caption, "parse_mode": "HTML"} if caption else {}
         attempts = {
             "photo": [("sendPhoto", "photo"), ("sendDocument", "document")],
@@ -591,13 +655,16 @@ class Bridge:
         for method, field_name in attempts:
             params = {} if method == "sendSticker" else extra
             try:
-                await self.tg.call(method, params, {field_name: (m.filename, m.content)})
-                if method == "sendSticker" and caption:
-                    await self.tg.send_text(caption)
-                return
+                await delivery.send(method, params, {field_name: (m.filename, m.content)})
+            except TelegramReplyNotFound:
+                raise
             except TelegramError as e:
                 log.info("%s не прошёл (%s), пробую другой способ", method, e)
                 last = e
+                continue
+            if method == "sendSticker" and caption:
+                await delivery.send_text(caption)
+            return
         raise last or TelegramError("не удалось отправить вложение")
 
     # ---- handlers
@@ -618,20 +685,31 @@ class Bridge:
         async with self.lock:
             if self.state.seen(message.id):
                 return
+            delivery = TelegramDelivery(self.tg)
+            link = message.link
+            if isinstance(link, ReplyLink) and link.chat_id == message.chat_id:
+                delivery.reply_to = self.state.telegram_id(link.message.id)
             try:
-                await self.send(await self.render(message))
+                rendered = await self.render(message)
+                try:
+                    await self.send(rendered, delivery)
+                except TelegramReplyNotFound:
+                    # Нативный ответ отклонён до отправки первой части.
+                    delivery.reply_to = None
+                    await self.send(rendered, delivery)
             except Exception as e:
                 log.exception("не удалось переслать %s", message.id)
                 try:
                     sender = await self.sender_header(message.sender)
-                    await self.tg.send_text(
+                    delivery.reply_to = None
+                    await delivery.send_text(
                         f"{sender}\n{html.escape(message.text or '')}\n"
                         f"<i>[ошибка пересылки: {html.escape(str(e))[:200]}]</i>"
                     )
                 except Exception:
                     log.exception("не удалось отправить даже текст")
                     return
-            self.state.add(message.id, ms(message.time))
+            self.state.add(message.id, ms(message.time), delivery.message_id)
 
     # ---- history
 
@@ -701,7 +779,7 @@ class Bridge:
             return
         async with self.lock:
             sender = await self.sender_header(message.sender)
-            await self.tg.send_text(
+            await TelegramDelivery(self.tg).send_text(
                 f"{sender} <i>✏️ изменил сообщение:</i>\n{html.escape(message.text or '')}"
             )
 
