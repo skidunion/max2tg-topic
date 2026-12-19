@@ -87,11 +87,20 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reply_parameters", second)
         self.assertEqual(bridge.state.telegram_id(2), 120)
 
+    async def test_zero_reply_chat_uses_saved_route(self):
+        bridge = self.bridge()
+        await bridge.process(max_message(1, "оригинал"))
+        await bridge.process(max_message(2, ".", reply_to=1, reply_chat=0))
+
+        _, params = self.requests[-1]
+        self.assertEqual(params["reply_parameters"], {"message_id": 110})
+        self.assertNotIn("<blockquote>", params["text"])
+
     async def test_unknown_legacy_and_other_chat_targets_keep_the_quote(self):
         (self.data_dir / "state.json").write_text('{"forwarded": [1], "last_time": 1000}')
         bridge = self.bridge()
         await bridge.process(max_message(2, "новое"))
-        await bridge.process(max_message(3, "ответ", reply_to=1))
+        await bridge.process(max_message(3, "ответ", reply_to=1, reply_chat=0))
         await bridge.process(max_message(4, "ответ", reply_to=2, reply_chat=8))
         await self.bridge(topic=6).process(max_message(5, "ответ", reply_to=2))
         for _, params in self.requests[1:]:

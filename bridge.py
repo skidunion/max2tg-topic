@@ -687,8 +687,11 @@ class Bridge:
                 return
             delivery = TelegramDelivery(self.tg)
             link = message.link
-            if isinstance(link, ReplyLink) and link.chat_id == message.chat_id:
-                delivery.reply_to = self.state.telegram_id(link.message.id)
+            if isinstance(link, ReplyLink):
+                # MAX can send 0 when the reply link omits the original chat.
+                target_chat_id = link.chat_id or link.message.chat_id or message.chat_id
+                if target_chat_id == message.chat_id:
+                    delivery.reply_to = self.state.telegram_id(link.message.id)
             try:
                 rendered = await self.render(message)
                 try:
